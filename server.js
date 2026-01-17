@@ -4,6 +4,43 @@ const { Server } = require('socket.io');
 const Redis = require('ioredis');
 
 const PORT = process.env.PORT || 3001;
+const LOG_LEVEL = process.env.LOG_LEVEL || 'info'; // debug, info, warn, error
+
+// Structured logger with levels and context
+const LOG_LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
+const currentLevel = LOG_LEVELS[LOG_LEVEL] ?? LOG_LEVELS.info;
+
+const logger = {
+  _format(level, category, message, meta = {}) {
+    const timestamp = new Date().toISOString();
+    const metaStr = Object.keys(meta).length ? ` ${JSON.stringify(meta)}` : '';
+    return `[${timestamp}] [${level.toUpperCase()}] [${category}] ${message}${metaStr}`;
+  },
+
+  debug(category, message, meta) {
+    if (currentLevel <= LOG_LEVELS.debug) {
+      console.log(this._format('debug', category, message, meta));
+    }
+  },
+
+  info(category, message, meta) {
+    if (currentLevel <= LOG_LEVELS.info) {
+      console.log(this._format('info', category, message, meta));
+    }
+  },
+
+  warn(category, message, meta) {
+    if (currentLevel <= LOG_LEVELS.warn) {
+      console.warn(this._format('warn', category, message, meta));
+    }
+  },
+
+  error(category, message, meta) {
+    if (currentLevel <= LOG_LEVELS.error) {
+      console.error(this._format('error', category, message, meta));
+    }
+  },
+};
 const REDIS_PREFIX = process.env.REDIS_PREFIX || '';
 
 const redis = new Redis({
@@ -12,8 +49,10 @@ const redis = new Redis({
   password: process.env.REDIS_PASSWORD || null,
 });
 
-redis.on('connect', () => console.log('Connected to Redis'));
-redis.on('error', (err) => console.error('Redis error:', err));
+redis.on('connect', () => logger.info('redis', 'Connected to Redis'));
+redis.on('error', (err) => logger.error('redis', 'Redis connection error', { error: err.message }));
+redis.on('close', () => logger.warn('redis', 'Redis connection closed'));
+redis.on('reconnecting', () => logger.info('redis', 'Reconnecting to Redis'));
 
 // Helper to build Redis keys with prefix
 const key = (suffix) => `${REDIS_PREFIX}${suffix}`;
@@ -30,18 +69,44 @@ const io = new Server(PORT, {
 });
 
 io.on('connection', (socket) => {
-  console.log('User connected:', socket.id);
+  const clientIp = socket.handshake.address;
+  const userAgent = socket.handshake.headers['user-agent'] || 'unknown';
+  socket.data.connectedAt = Date.now();
+
+  logger.info('connection', 'New socket connection', {
+    socketId: socket.id,
+    clientIp,
+    userAgent: userAgent.substring(0, 100),
+  });
 
   socket.on('join-room', async ({ room_code, token, display_name }) => {
+    const joinStartTime = Date.now();
+
     try {
       if (!room_code || !token) {
+        logger.warn('join-room', 'Join attempt with missing credentials', {
+          socketId: socket.id,
+          hasRoomCode: !!room_code,
+          hasToken: !!token,
+        });
         socket.emit('error', { message: 'Missing room_code or token', code: 'BAD_REQUEST' });
         return socket.disconnect();
       }
 
+      logger.debug('join-room', 'Validating room token', {
+        socketId: socket.id,
+        roomCode: room_code,
+        displayName: display_name,
+      });
+
       // Validate token with Redis
       const valid = await redis.get(kToken(room_code, token));
       if (!valid) {
+        logger.warn('join-room', 'Invalid room token rejected', {
+          socketId: socket.id,
+          roomCode: room_code,
+          displayName: display_name,
+        });
         socket.emit('error', { message: 'Invalid room token', code: 'INVALID_TOKEN' });
         return socket.disconnect();
       }
@@ -81,28 +146,123 @@ io.on('connection', (socket) => {
         display_name: socket.data.display_name,
       });
 
-      console.log(`${socket.data.display_name} joined room ${room_code}`);
+      const joinDuration = Date.now() - joinStartTime;
+      logger.info('join-room', 'User joined room successfully', {
+        socketId: socket.id,
+        roomCode: room_code,
+        displayName: socket.data.display_name,
+        participantCount: participants.length,
+        hasTimer: !!Object.keys(timerState).length,
+        hasPresenter: !!presenter,
+        joinDurationMs: joinDuration,
+      });
     } catch (err) {
-      console.error('join-room error:', err);
+      logger.error('join-room', 'Join room failed', {
+        socketId: socket.id,
+        roomCode: room_code,
+        displayName: display_name,
+        error: err.message,
+        stack: err.stack,
+      });
       socket.emit('error', { message: 'Join failed', code: 'JOIN_FAILED' });
       socket.disconnect();
     }
   });
 
-  // WebRTC signaling
+  // WebRTC signaling - critical for video connections
   socket.on('offer', ({ to, offer }) => {
-    if (!to) return;
+    if (!to) {
+      logger.warn('webrtc', 'Offer received without target peer', {
+        from: socket.id,
+        roomCode: socket.data.room_code,
+      });
+      return;
+    }
+
+    logger.debug('webrtc', 'SDP offer relayed', {
+      from: socket.id,
+      to,
+      roomCode: socket.data.room_code,
+      offerType: offer?.type,
+      sdpLength: offer?.sdp?.length || 0,
+    });
+
     io.to(to).emit('offer', { from: socket.id, offer });
   });
 
   socket.on('answer', ({ to, answer }) => {
-    if (!to) return;
+    if (!to) {
+      logger.warn('webrtc', 'Answer received without target peer', {
+        from: socket.id,
+        roomCode: socket.data.room_code,
+      });
+      return;
+    }
+
+    logger.debug('webrtc', 'SDP answer relayed', {
+      from: socket.id,
+      to,
+      roomCode: socket.data.room_code,
+      answerType: answer?.type,
+      sdpLength: answer?.sdp?.length || 0,
+    });
+
     io.to(to).emit('answer', { from: socket.id, answer });
   });
 
   socket.on('ice-candidate', ({ to, candidate }) => {
-    if (!to) return;
+    if (!to) {
+      logger.warn('webrtc', 'ICE candidate received without target peer', {
+        from: socket.id,
+        roomCode: socket.data.room_code,
+      });
+      return;
+    }
+
+    // Log ICE candidate details - helpful for debugging NAT traversal issues
+    logger.debug('webrtc', 'ICE candidate relayed', {
+      from: socket.id,
+      to,
+      roomCode: socket.data.room_code,
+      candidateType: candidate?.candidate ? extractIceCandidateType(candidate.candidate) : 'null',
+      sdpMid: candidate?.sdpMid,
+      sdpMLineIndex: candidate?.sdpMLineIndex,
+    });
+
     io.to(to).emit('ice-candidate', { from: socket.id, candidate });
+  });
+
+  // Helper to extract ICE candidate type from SDP string
+  function extractIceCandidateType(candidateStr) {
+    if (!candidateStr) return 'empty';
+    if (candidateStr.includes('typ host')) return 'host';
+    if (candidateStr.includes('typ srflx')) return 'srflx';
+    if (candidateStr.includes('typ prflx')) return 'prflx';
+    if (candidateStr.includes('typ relay')) return 'relay';
+    return 'unknown';
+  }
+
+  // WebRTC connection state tracking (optional client event)
+  socket.on('peer-connection-state', ({ peerId, state, iceState }) => {
+    logger.info('webrtc', 'Peer connection state changed', {
+      socketId: socket.id,
+      peerId,
+      roomCode: socket.data.room_code,
+      connectionState: state,
+      iceConnectionState: iceState,
+    });
+  });
+
+  // WebRTC connection failure reporting (optional client event)
+  socket.on('peer-connection-failed', ({ peerId, error, iceState, signalingState }) => {
+    logger.error('webrtc', 'Peer connection failed', {
+      socketId: socket.id,
+      peerId,
+      roomCode: socket.data.room_code,
+      error,
+      iceConnectionState: iceState,
+      signalingState,
+    });
   });
 
   // Timer controls
@@ -124,8 +284,19 @@ io.on('connection', (socket) => {
     try {
       await redis.hmset(kTimer(room_code), timerData);
       io.to(room_code).emit('timer-update', timerData);
+
+      logger.info('timer', 'Timer started', {
+        socketId: socket.id,
+        roomCode: room_code,
+        timerType: mode,
+        durationSecs: remaining,
+      });
     } catch (err) {
-      console.error('start-timer error:', err);
+      logger.error('timer', 'Failed to start timer', {
+        socketId: socket.id,
+        roomCode: room_code,
+        error: err.message,
+      });
     }
   });
 
@@ -151,8 +322,19 @@ io.on('connection', (socket) => {
       });
 
       io.to(room_code).emit('timer-update', { status: 'paused', remaining });
+
+      logger.info('timer', 'Timer paused', {
+        socketId: socket.id,
+        roomCode: room_code,
+        remainingSecs: remaining,
+        elapsedSecs: elapsed,
+      });
     } catch (err) {
-      console.error('pause-timer error:', err);
+      logger.error('timer', 'Failed to pause timer', {
+        socketId: socket.id,
+        roomCode: room_code,
+        error: err.message,
+      });
     }
   });
 
@@ -172,13 +354,24 @@ io.on('connection', (socket) => {
         // keep existing remaining
       });
 
+      const remaining = parseInt(timer.remaining || '0', 10);
       io.to(room_code).emit('timer-update', {
         status: 'running',
-        remaining: parseInt(timer.remaining || '0', 10),
+        remaining,
         started_at,
       });
+
+      logger.info('timer', 'Timer resumed', {
+        socketId: socket.id,
+        roomCode: room_code,
+        remainingSecs: remaining,
+      });
     } catch (err) {
-      console.error('resume-timer error:', err);
+      logger.error('timer', 'Failed to resume timer', {
+        socketId: socket.id,
+        roomCode: room_code,
+        error: err.message,
+      });
     }
   });
 
@@ -189,8 +382,17 @@ io.on('connection', (socket) => {
     try {
       await redis.del(kTimer(room_code));
       io.to(room_code).emit('timer-update', { status: 'stopped' });
+
+      logger.info('timer', 'Timer reset', {
+        socketId: socket.id,
+        roomCode: room_code,
+      });
     } catch (err) {
-      console.error('reset-timer error:', err);
+      logger.error('timer', 'Failed to reset timer', {
+        socketId: socket.id,
+        roomCode: room_code,
+        error: err.message,
+      });
     }
   });
 
@@ -200,10 +402,22 @@ io.on('connection', (socket) => {
     if (!room_code) return;
 
     try {
+      const previousPresenter = await redis.get(kPresenter(room_code));
       await redis.set(kPresenter(room_code), socket.id);
       io.to(room_code).emit('presenter-changed', { presenter_id: socket.id });
+
+      logger.info('presenter', 'User started presenting', {
+        socketId: socket.id,
+        roomCode: room_code,
+        displayName: socket.data.display_name,
+        previousPresenter,
+      });
     } catch (err) {
-      console.error('start-presenting error:', err);
+      logger.error('presenter', 'Failed to start presenting', {
+        socketId: socket.id,
+        roomCode: room_code,
+        error: err.message,
+      });
     }
   });
 
@@ -216,9 +430,19 @@ io.on('connection', (socket) => {
       if (currentPresenter === socket.id) {
         await redis.del(kPresenter(room_code));
         io.to(room_code).emit('presenter-changed', { presenter_id: null });
+
+        logger.info('presenter', 'User stopped presenting', {
+          socketId: socket.id,
+          roomCode: room_code,
+          displayName: socket.data.display_name,
+        });
       }
     } catch (err) {
-      console.error('stop-presenting error:', err);
+      logger.error('presenter', 'Failed to stop presenting', {
+        socketId: socket.id,
+        roomCode: room_code,
+        error: err.message,
+      });
     }
   });
 
@@ -227,6 +451,13 @@ io.on('connection', (socket) => {
     const room_code = socket.data.room_code;
     if (!room_code) return;
 
+    logger.debug('interaction', 'Hand raise state changed', {
+      socketId: socket.id,
+      roomCode: room_code,
+      displayName: socket.data.display_name,
+      raised: !!raised,
+    });
+
     io.to(room_code).emit('hand-raised', { socket_id: socket.id, raised: !!raised });
   });
 
@@ -234,6 +465,14 @@ io.on('connection', (socket) => {
   socket.on('chat-message', ({ message, type } = {}) => {
     const room_code = socket.data.room_code;
     if (!room_code) return;
+
+    logger.debug('chat', 'Message relayed', {
+      socketId: socket.id,
+      roomCode: room_code,
+      displayName: socket.data.display_name,
+      messageType: type || 'text',
+      messageLength: message?.length || 0,
+    });
 
     socket.to(room_code).emit('chat-message', {
       sender_id: socket.id,
@@ -245,10 +484,16 @@ io.on('connection', (socket) => {
   });
 
   // Cleanup on disconnect
-  socket.on('disconnect', async () => {
+  socket.on('disconnect', async (reason) => {
     const room_code = socket.data.room_code;
+    const sessionDuration = socket.data.connectedAt ? Date.now() - socket.data.connectedAt : null;
+
     if (!room_code) {
-      console.log('User disconnected:', socket.id);
+      logger.info('disconnect', 'User disconnected (no room)', {
+        socketId: socket.id,
+        reason,
+        sessionDurationMs: sessionDuration,
+      });
       return;
     }
 
@@ -264,7 +509,8 @@ io.on('connection', (socket) => {
 
       // Clear presenter if this user was presenting
       const presenter = await redis.get(kPresenter(room_code));
-      if (presenter === socket.id) {
+      const wasPresenting = presenter === socket.id;
+      if (wasPresenting) {
         await redis.del(kPresenter(room_code));
         io.to(room_code).emit('presenter-changed', { presenter_id: null });
       }
@@ -279,13 +525,33 @@ io.on('connection', (socket) => {
           .del(kTimer(room_code))
           .del(kPresenter(room_code))
           .exec();
+
+        logger.info('room', 'Room cleaned up (empty)', { roomCode: room_code });
       }
 
-      console.log(`User ${socket.id} left room ${room_code}`);
+      logger.info('disconnect', 'User disconnected from room', {
+        socketId: socket.id,
+        roomCode: room_code,
+        displayName: socket.data.display_name,
+        reason,
+        sessionDurationMs: sessionDuration,
+        wasPresenting,
+        remainingParticipants: remainingCount,
+      });
     } catch (err) {
-      console.error('disconnect cleanup error:', err);
+      logger.error('disconnect', 'Disconnect cleanup failed', {
+        socketId: socket.id,
+        roomCode: room_code,
+        error: err.message,
+        stack: err.stack,
+      });
     }
   });
 });
 
-console.log(`FlowSync signaling server running on port ${PORT}`);
+logger.info('server', 'FlowSync signaling server started', {
+  port: PORT,
+  logLevel: LOG_LEVEL,
+  redisHost: process.env.REDIS_HOST || '127.0.0.1',
+  redisPort: process.env.REDIS_PORT || 6379,
+});
